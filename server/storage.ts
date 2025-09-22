@@ -49,7 +49,7 @@ export interface IStorage {
   getDocuments(filters?: { submittedBy?: string; status?: string; workflowId?: string }): Promise<Document[]>;
   getDocumentById(id: string): Promise<Document | undefined>;
   updateDocument(id: string, document: Partial<InsertDocument>): Promise<Document>;
-  getPendingApprovals(approverId?: string): Promise<any[]>;
+  getPendingApprovals(approverRole?: string): Promise<any[]>;
 
   // Document version operations
   createDocumentVersion(version: any): Promise<DocumentVersion>;
@@ -187,8 +187,8 @@ export class DatabaseStorage implements IStorage {
     return updated;
   }
 
-  async getPendingApprovals(approverId?: string): Promise<any[]> {
-    const query = db
+  async getPendingApprovals(approverRole?: string): Promise<any[]> {
+    const baseQuery = db
       .select({
         id: documents.id,
         name: documents.name,
@@ -206,18 +206,34 @@ export class DatabaseStorage implements IStorage {
           id: workflows.id,
           name: workflows.name,
         },
+        currentStage: {
+          id: workflowStages.id,
+          name: workflowStages.name,
+          approverRole: workflowStages.approverRole,
+        },
       })
       .from(documents)
       .leftJoin(users, eq(documents.submittedBy, users.id))
       .leftJoin(workflows, eq(documents.workflowId, workflows.id))
-      .where(
-        or(
-          eq(documents.status, "pending"),
-          eq(documents.status, "in_review")
-        )
-      );
+      .leftJoin(workflowStages, eq(documents.currentStageId, workflowStages.id));
 
-    return await query.orderBy(desc(documents.createdAt));
+    // Build conditions array
+    const conditions = [
+      or(
+        eq(documents.status, "pending"),
+        eq(documents.status, "in_review")
+      ),
+      sql`${documents.currentStageId} IS NOT NULL`
+    ];
+
+    // Add role filter if specified
+    if (approverRole) {
+      conditions.push(eq(workflowStages.approverRole, approverRole));
+    }
+
+    return await baseQuery
+      .where(and(...conditions))
+      .orderBy(desc(documents.createdAt));
   }
 
   // Document version operations

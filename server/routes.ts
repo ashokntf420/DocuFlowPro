@@ -73,6 +73,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/workflows", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can create workflows" });
+      }
       const workflowData = insertWorkflowSchema.parse({
         ...req.body,
         createdBy: userId,
@@ -231,6 +237,32 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(404).json({ message: "Document not found" });
       }
 
+      // Validate document is in approvable state
+      if (!document.currentStageId || !['pending', 'in_review'].includes(document.status)) {
+        return res.status(400).json({ message: "Document is not in an approvable state" });
+      }
+
+      // Get the current stage to check required approver role
+      const stages = await storage.getWorkflowStages(document.workflowId);
+      const currentStage = stages.find(s => s.id === document.currentStageId);
+      if (!currentStage) {
+        return res.status(404).json({ message: "Current approval stage not found" });
+      }
+
+      // Check if user is authorized for this specific stage
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser) {
+        return res.status(401).json({ message: "User not found" });
+      }
+
+      // Admin can approve any stage, otherwise must match stage's required approver role
+      const canApprove = currentUser.role === 'admin' || currentUser.role === currentStage.approverRole;
+      if (!canApprove) {
+        return res.status(403).json({ 
+          message: `Only ${currentStage.approverRole} role or admin can approve this stage` 
+        });
+      }
+
       // Create approval record
       const approval = await storage.createApproval({
         documentId,
@@ -314,9 +346,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/dashboard/pending-approvals", isAuthenticated, async (req, res) => {
+  app.get("/api/dashboard/pending-approvals", isAuthenticated, async (req: any, res) => {
     try {
-      const pendingApprovals = await storage.getPendingApprovals();
+      const userId = req.user?.claims?.sub;
+      const currentUser = await storage.getUser(userId);
+      
+      if (!currentUser) {
+        return res.status(401).json({ message: "User not found" });
+      }
+
+      // Admin can see all pending approvals, others only see ones they can approve
+      const pendingApprovals = await storage.getPendingApprovals(
+        currentUser.role === 'admin' ? undefined : currentUser.role
+      );
       res.json(pendingApprovals);
     } catch (error) {
       console.error("Error fetching pending approvals:", error);
