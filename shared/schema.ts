@@ -42,6 +42,26 @@ export const workflowStatusEnum = pgEnum("workflow_status", ["active", "inactive
 // Priority enum
 export const priorityEnum = pgEnum("priority", ["low", "medium", "high"]);
 
+// Workflow node types enum
+export const nodeTypeEnum = pgEnum("node_type", [
+  "start",
+  "approval", 
+  "condition",
+  "action",
+  "end"
+]);
+
+// Condition types enum
+export const conditionTypeEnum = pgEnum("condition_type", [
+  "field_equals",
+  "field_contains",
+  "user_role",
+  "document_type",
+  "priority_level",
+  "department",
+  "custom"
+]);
+
 // Users table - required for Replit Auth
 export const users = pgTable("users", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -140,6 +160,44 @@ export const emailNotifications = pgTable("email_notifications", {
   createdAt: timestamp("created_at").defaultNow(),
 });
 
+// Workflow nodes for visual workflow designer
+export const workflowNodes = pgTable("workflow_nodes", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  workflowId: varchar("workflow_id").references(() => workflows.id, { onDelete: "cascade" }).notNull(),
+  type: nodeTypeEnum("type").notNull(),
+  name: varchar("name").notNull(),
+  description: text("description"),
+  position: jsonb("position"), // {x: number, y: number}
+  config: jsonb("config"), // node-specific configuration
+  approverRole: userRoleEnum("approver_role"), // for approval nodes
+  escalationHours: integer("escalation_hours").default(24),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// Workflow connections between nodes
+export const workflowConnections = pgTable("workflow_connections", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  workflowId: varchar("workflow_id").references(() => workflows.id, { onDelete: "cascade" }).notNull(),
+  sourceNodeId: varchar("source_node_id").references(() => workflowNodes.id, { onDelete: "cascade" }).notNull(),
+  targetNodeId: varchar("target_node_id").references(() => workflowNodes.id, { onDelete: "cascade" }).notNull(),
+  label: varchar("label"), // "Yes", "No", "Approved", etc.
+  condition: jsonb("condition"), // conditional logic for this connection
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+// Workflow conditions for decision nodes
+export const workflowConditions = pgTable("workflow_conditions", {
+  id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+  nodeId: varchar("node_id").references(() => workflowNodes.id, { onDelete: "cascade" }).notNull(),
+  type: conditionTypeEnum("type").notNull(),
+  field: varchar("field"), // field to check
+  operator: varchar("operator").notNull(), // "equals", "contains", "greater_than", etc.
+  value: varchar("value").notNull(), // value to compare against
+  logicOperator: varchar("logic_operator").default("AND"), // "AND" or "OR" for multiple conditions
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
 // Relations
 export const usersRelations = relations(users, ({ many }) => ({
   submittedDocuments: many(documents, { relationName: "submitter" }),
@@ -156,6 +214,8 @@ export const workflowsRelations = relations(workflows, ({ one, many }) => ({
   }),
   stages: many(workflowStages),
   documents: many(documents),
+  nodes: many(workflowNodes),
+  connections: many(workflowConnections),
 }));
 
 export const workflowStagesRelations = relations(workflowStages, ({ one, many }) => ({
@@ -224,6 +284,40 @@ export const emailNotificationsRelations = relations(emailNotifications, ({ one 
   }),
 }));
 
+export const workflowNodesRelations = relations(workflowNodes, ({ one, many }) => ({
+  workflow: one(workflows, {
+    fields: [workflowNodes.workflowId],
+    references: [workflows.id],
+  }),
+  sourceConnections: many(workflowConnections, { relationName: "sourceNode" }),
+  targetConnections: many(workflowConnections, { relationName: "targetNode" }),
+  conditions: many(workflowConditions),
+}));
+
+export const workflowConnectionsRelations = relations(workflowConnections, ({ one }) => ({
+  workflow: one(workflows, {
+    fields: [workflowConnections.workflowId],
+    references: [workflows.id],
+  }),
+  sourceNode: one(workflowNodes, {
+    fields: [workflowConnections.sourceNodeId],
+    references: [workflowNodes.id],
+    relationName: "sourceNode",
+  }),
+  targetNode: one(workflowNodes, {
+    fields: [workflowConnections.targetNodeId],
+    references: [workflowNodes.id],
+    relationName: "targetNode",
+  }),
+}));
+
+export const workflowConditionsRelations = relations(workflowConditions, ({ one }) => ({
+  node: one(workflowNodes, {
+    fields: [workflowConditions.nodeId],
+    references: [workflowNodes.id],
+  }),
+}));
+
 // Insert schemas
 export const upsertUserSchema = createInsertSchema(users).pick({
   id: true,
@@ -276,6 +370,22 @@ export const insertEmailNotificationSchema = createInsertSchema(emailNotificatio
   createdAt: true,
 });
 
+export const insertWorkflowNodeSchema = createInsertSchema(workflowNodes).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export const insertWorkflowConnectionSchema = createInsertSchema(workflowConnections).omit({
+  id: true,
+  createdAt: true,
+});
+
+export const insertWorkflowConditionSchema = createInsertSchema(workflowConditions).omit({
+  id: true,
+  createdAt: true,
+});
+
 // Types
 export type UpsertUser = z.infer<typeof upsertUserSchema>;
 export type User = typeof users.$inferSelect;
@@ -292,3 +402,9 @@ export type InsertAuditLog = z.infer<typeof insertAuditLogSchema>;
 export type AuditLog = typeof auditLog.$inferSelect;
 export type InsertEmailNotification = z.infer<typeof insertEmailNotificationSchema>;
 export type EmailNotification = typeof emailNotifications.$inferSelect;
+export type InsertWorkflowNode = z.infer<typeof insertWorkflowNodeSchema>;
+export type WorkflowNode = typeof workflowNodes.$inferSelect;
+export type InsertWorkflowConnection = z.infer<typeof insertWorkflowConnectionSchema>;
+export type WorkflowConnection = typeof workflowConnections.$inferSelect;
+export type InsertWorkflowCondition = z.infer<typeof insertWorkflowConditionSchema>;
+export type WorkflowCondition = typeof workflowConditions.$inferSelect;

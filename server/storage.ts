@@ -2,6 +2,9 @@ import {
   users,
   workflows,
   workflowStages,
+  workflowNodes,
+  workflowConnections,
+  workflowConditions,
   documents,
   documentVersions,
   approvals,
@@ -13,6 +16,12 @@ import {
   type Workflow,
   type InsertWorkflowStage,
   type WorkflowStage,
+  type InsertWorkflowNode,
+  type WorkflowNode,
+  type InsertWorkflowConnection,
+  type WorkflowConnection,
+  type InsertWorkflowCondition,
+  type WorkflowCondition,
   type InsertDocument,
   type Document,
   type DocumentVersion,
@@ -43,6 +52,23 @@ export interface IStorage {
   createWorkflowStage(stage: InsertWorkflowStage): Promise<WorkflowStage>;
   getWorkflowStages(workflowId: string): Promise<WorkflowStage[]>;
   deleteWorkflowStages(workflowId: string): Promise<void>;
+
+  // Workflow node operations
+  createWorkflowNode(node: InsertWorkflowNode & { id?: string }): Promise<WorkflowNode>;
+  getWorkflowNodes(workflowId: string): Promise<WorkflowNode[]>;
+  updateWorkflowNode(id: string, node: Partial<InsertWorkflowNode>): Promise<WorkflowNode>;
+  deleteWorkflowNode(id: string): Promise<void>;
+
+  // Workflow connection operations
+  createWorkflowConnection(connection: InsertWorkflowConnection): Promise<WorkflowConnection>;
+  getWorkflowConnections(workflowId: string): Promise<WorkflowConnection[]>;
+  updateWorkflowConnection(id: string, connection: Partial<InsertWorkflowConnection>): Promise<WorkflowConnection>;
+  deleteWorkflowConnection(id: string): Promise<void>;
+
+  // Workflow condition operations
+  createWorkflowCondition(condition: InsertWorkflowCondition): Promise<WorkflowCondition>;
+  getWorkflowConditions(nodeId: string): Promise<WorkflowCondition[]>;
+  deleteWorkflowConditions(nodeId: string): Promise<void>;
 
   // Document operations
   createDocument(document: InsertDocument): Promise<Document>;
@@ -142,6 +168,78 @@ export class DatabaseStorage implements IStorage {
 
   async deleteWorkflowStages(workflowId: string): Promise<void> {
     await db.delete(workflowStages).where(eq(workflowStages.workflowId, workflowId));
+  }
+
+  // Workflow node operations
+  async createWorkflowNode(node: InsertWorkflowNode & { id?: string }): Promise<WorkflowNode> {
+    const [created] = await db.insert(workflowNodes).values(node).returning();
+    return created;
+  }
+
+  async getWorkflowNodes(workflowId: string): Promise<WorkflowNode[]> {
+    return await db
+      .select()
+      .from(workflowNodes)
+      .where(eq(workflowNodes.workflowId, workflowId))
+      .orderBy(workflowNodes.createdAt);
+  }
+
+  async updateWorkflowNode(id: string, node: Partial<InsertWorkflowNode>): Promise<WorkflowNode> {
+    const [updated] = await db
+      .update(workflowNodes)
+      .set({ ...node, updatedAt: new Date() })
+      .where(eq(workflowNodes.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteWorkflowNode(id: string): Promise<void> {
+    await db.delete(workflowNodes).where(eq(workflowNodes.id, id));
+  }
+
+  // Workflow connection operations
+  async createWorkflowConnection(connection: InsertWorkflowConnection): Promise<WorkflowConnection> {
+    const [created] = await db.insert(workflowConnections).values(connection).returning();
+    return created;
+  }
+
+  async getWorkflowConnections(workflowId: string): Promise<WorkflowConnection[]> {
+    return await db
+      .select()
+      .from(workflowConnections)
+      .where(eq(workflowConnections.workflowId, workflowId))
+      .orderBy(workflowConnections.createdAt);
+  }
+
+  async updateWorkflowConnection(id: string, connection: Partial<InsertWorkflowConnection>): Promise<WorkflowConnection> {
+    const [updated] = await db
+      .update(workflowConnections)
+      .set(connection)
+      .where(eq(workflowConnections.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteWorkflowConnection(id: string): Promise<void> {
+    await db.delete(workflowConnections).where(eq(workflowConnections.id, id));
+  }
+
+  // Workflow condition operations
+  async createWorkflowCondition(condition: InsertWorkflowCondition): Promise<WorkflowCondition> {
+    const [created] = await db.insert(workflowConditions).values(condition).returning();
+    return created;
+  }
+
+  async getWorkflowConditions(nodeId: string): Promise<WorkflowCondition[]> {
+    return await db
+      .select()
+      .from(workflowConditions)
+      .where(eq(workflowConditions.nodeId, nodeId))
+      .orderBy(workflowConditions.createdAt);
+  }
+
+  async deleteWorkflowConditions(nodeId: string): Promise<void> {
+    await db.delete(workflowConditions).where(eq(workflowConditions.nodeId, nodeId));
   }
 
   // Document operations

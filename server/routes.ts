@@ -124,10 +124,244 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       
       const stages = await storage.getWorkflowStages(workflow.id);
-      res.json({ ...workflow, stages });
+      const nodes = await storage.getWorkflowNodes(workflow.id);
+      const connections = await storage.getWorkflowConnections(workflow.id);
+      
+      res.json({ ...workflow, stages, nodes, connections });
     } catch (error) {
       console.error("Error fetching workflow:", error);
       res.status(500).json({ message: "Failed to fetch workflow" });
+    }
+  });
+
+  app.put("/api/workflows/:id", isAuthenticated, async (req: any, res) => {
+    try {
+      const { id } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      // Update basic workflow properties
+      const { nodes, connections, stages, ...workflowData } = req.body;
+      if (Object.keys(workflowData).length > 0) {
+        await storage.updateWorkflow(id, workflowData);
+      }
+
+      // Handle workflow nodes if provided
+      if (nodes && Array.isArray(nodes)) {
+        const existingNodes = await storage.getWorkflowNodes(id);
+        const existingNodeMap = new Map(existingNodes.map(node => [node.id, node]));
+        const incomingNodeIds = new Set(nodes.map(node => node.id));
+        
+        // Delete nodes that are no longer present
+        for (const existingNode of existingNodes) {
+          if (!incomingNodeIds.has(existingNode.id)) {
+            await storage.deleteWorkflowNode(existingNode.id);
+          }
+        }
+        
+        // Upsert nodes (update existing, create new)
+        for (const nodeData of nodes) {
+          const existingNode = existingNodeMap.get(nodeData.id);
+          
+          if (existingNode) {
+            // Update existing node
+            await storage.updateWorkflowNode(nodeData.id, {
+              type: nodeData.type,
+              name: nodeData.name,
+              description: nodeData.description,
+              position: nodeData.position,
+              config: nodeData.config,
+              approverRole: nodeData.approverRole,
+              escalationHours: nodeData.escalationHours,
+            });
+          } else {
+            // Create new node with the provided ID
+            await storage.createWorkflowNode({
+              id: nodeData.id, // Use the frontend-provided ID
+              workflowId: id,
+              type: nodeData.type,
+              name: nodeData.name,
+              description: nodeData.description,
+              position: nodeData.position,
+              config: nodeData.config,
+              approverRole: nodeData.approverRole,
+              escalationHours: nodeData.escalationHours,
+            });
+          }
+        }
+      }
+
+      // Handle workflow connections if provided
+      if (connections && Array.isArray(connections)) {
+        const existingConnections = await storage.getWorkflowConnections(id);
+        
+        // Delete existing connections
+        for (const conn of existingConnections) {
+          await storage.deleteWorkflowConnection(conn.id);
+        }
+        
+        // Create new connections
+        for (const connData of connections) {
+          await storage.createWorkflowConnection({
+            workflowId: id,
+            sourceNodeId: connData.sourceNodeId,
+            targetNodeId: connData.targetNodeId,
+            label: connData.label,
+            condition: connData.condition,
+          });
+        }
+      }
+
+      // Get updated workflow with all relations
+      const updatedWorkflow = await storage.getWorkflowById(id);
+      const updatedStages = await storage.getWorkflowStages(id);
+      const updatedNodes = await storage.getWorkflowNodes(id);
+      const updatedConnections = await storage.getWorkflowConnections(id);
+      
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "workflow",
+        entityId: id,
+        action: "updated",
+        userId,
+        changes: { name: updatedWorkflow?.name },
+      });
+      
+      res.json({ ...updatedWorkflow, stages: updatedStages, nodes: updatedNodes, connections: updatedConnections });
+    } catch (error) {
+      console.error("Error updating workflow:", error);
+      res.status(500).json({ message: "Failed to update workflow" });
+    }
+  });
+
+  // Workflow nodes API
+  app.post("/api/workflows/:workflowId/nodes", isAuthenticated, async (req: any, res) => {
+    try {
+      const { workflowId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      const nodeData = {
+        workflowId,
+        ...req.body,
+      };
+
+      const node = await storage.createWorkflowNode(nodeData);
+      res.json(node);
+    } catch (error) {
+      console.error("Error creating workflow node:", error);
+      res.status(500).json({ message: "Failed to create workflow node" });
+    }
+  });
+
+  app.put("/api/workflows/:workflowId/nodes/:nodeId", isAuthenticated, async (req: any, res) => {
+    try {
+      const { nodeId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      const node = await storage.updateWorkflowNode(nodeId, req.body);
+      res.json(node);
+    } catch (error) {
+      console.error("Error updating workflow node:", error);
+      res.status(500).json({ message: "Failed to update workflow node" });
+    }
+  });
+
+  app.delete("/api/workflows/:workflowId/nodes/:nodeId", isAuthenticated, async (req: any, res) => {
+    try {
+      const { nodeId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      await storage.deleteWorkflowNode(nodeId);
+      res.json({ success: true });
+    } catch (error) {
+      console.error("Error deleting workflow node:", error);
+      res.status(500).json({ message: "Failed to delete workflow node" });
+    }
+  });
+
+  // Workflow connections API
+  app.post("/api/workflows/:workflowId/connections", isAuthenticated, async (req: any, res) => {
+    try {
+      const { workflowId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      const connectionData = {
+        workflowId,
+        ...req.body,
+      };
+
+      const connection = await storage.createWorkflowConnection(connectionData);
+      res.json(connection);
+    } catch (error) {
+      console.error("Error creating workflow connection:", error);
+      res.status(500).json({ message: "Failed to create workflow connection" });
+    }
+  });
+
+  app.put("/api/workflows/:workflowId/connections/:connectionId", isAuthenticated, async (req: any, res) => {
+    try {
+      const { connectionId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      const connection = await storage.updateWorkflowConnection(connectionId, req.body);
+      res.json(connection);
+    } catch (error) {
+      console.error("Error updating workflow connection:", error);
+      res.status(500).json({ message: "Failed to update workflow connection" });
+    }
+  });
+
+  app.delete("/api/workflows/:workflowId/connections/:connectionId", isAuthenticated, async (req: any, res) => {
+    try {
+      const { connectionId } = req.params;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflows" });
+      }
+
+      await storage.deleteWorkflowConnection(connectionId);
+      res.json({ success: true });
+    } catch (error) {
+      console.error("Error deleting workflow connection:", error);
+      res.status(500).json({ message: "Failed to delete workflow connection" });
     }
   });
 
@@ -379,7 +613,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // User management routes (admin only)
   app.get("/api/users", isAuthenticated, async (req: any, res) => {
     try {
-      const currentUser = await storage.getUser((req.user as any).claims.sub);
+      const currentUser = await storage.getUser(req.user?.claims?.sub);
       if (currentUser?.role !== "admin") {
         return res.status(403).json({ message: "Access denied" });
       }

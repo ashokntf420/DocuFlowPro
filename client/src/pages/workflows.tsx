@@ -13,6 +13,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import WorkflowCreationModal from "@/components/workflow/workflow-creation-modal";
 import { apiRequest } from "@/lib/queryClient";
+import { Link } from "wouter";
+import { Palette } from "lucide-react";
 
 export default function Workflows() {
   const { toast } = useToast();
@@ -192,6 +194,17 @@ export default function Workflows() {
                           >
                             <i className="fas fa-eye"></i>
                           </Button>
+                          {user?.role === 'admin' && (
+                            <Link href={`/workflow-designer/${workflow.id}`}>
+                              <Button 
+                                variant="ghost" 
+                                size="sm"
+                                data-testid={`button-design-workflow-${workflow.id}`}
+                              >
+                                <Palette className="w-4 h-4" />
+                              </Button>
+                            </Link>
+                          )}
                           {(user?.role === 'admin' || workflow.createdBy === user?.id) && (
                             <Button 
                               variant="ghost" 

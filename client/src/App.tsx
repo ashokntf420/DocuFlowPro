@@ -10,6 +10,7 @@ import MyTasks from "@/pages/my-tasks";
 import SubmitDocument from "@/pages/submit-document";
 import Documents from "@/pages/documents";
 import Workflows from "@/pages/workflows";
+import WorkflowDesigner from "@/pages/workflow-designer";
 import Users from "@/pages/users";
 import Reports from "@/pages/reports";
 import Settings from "@/pages/settings";
@@ -29,6 +30,7 @@ function Router() {
           <Route path="/submit-document" component={SubmitDocument} />
           <Route path="/documents" component={Documents} />
           <Route path="/workflows" component={Workflows} />
+          <Route path="/workflow-designer/:id?" component={WorkflowDesigner} />
           <Route path="/users" component={Users} />
           <Route path="/reports" component={Reports} />
           <Route path="/settings" component={Settings} />
