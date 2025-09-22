@@ -51,7 +51,7 @@ export default function SubmitDocument() {
     }
   }, [isAuthenticated, isLoading, toast]);
 
-  const { data: workflows } = useQuery({
+  const { data: workflows = [] } = useQuery<any[]>({
     queryKey: ["/api/workflows"],
     retry: false,
   });

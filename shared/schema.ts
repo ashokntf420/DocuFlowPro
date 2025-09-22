@@ -253,6 +253,12 @@ export const insertDocumentSchema = createInsertSchema(documents).omit({
   currentStageId: true,
 });
 
+export const updateDocumentSchema = createInsertSchema(documents).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+}).partial();
+
 export const insertApprovalSchema = createInsertSchema(approvals).omit({
   id: true,
   createdAt: true,

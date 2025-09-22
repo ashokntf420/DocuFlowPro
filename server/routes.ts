@@ -4,9 +4,9 @@ import { storage } from "./storage";
 import { setupAuth, isAuthenticated } from "./replitAuth";
 import { ObjectStorageService, ObjectNotFoundError } from "./objectStorage";
 import { ObjectPermission } from "./objectAcl";
-import { emailService } from "./emailService";
+import { emailService, sendEmail } from "./emailService";
 import { z } from "zod";
-import { insertWorkflowSchema, insertWorkflowStageSchema, insertDocumentSchema, insertApprovalSchema } from "@shared/schema";
+import { insertWorkflowSchema, insertWorkflowStageSchema, insertDocumentSchema, insertApprovalSchema, updateDocumentSchema } from "@shared/schema";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   // Auth middleware
@@ -15,7 +15,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Auth routes
   app.get('/api/auth/user', isAuthenticated, async (req: any, res) => {
     try {
-      const userId = req.user.claims.sub;
+      const userId = req.user?.claims?.sub;
       const user = await storage.getUser(userId);
       res.json(user);
     } catch (error) {
@@ -25,7 +25,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Object storage routes for protected file uploading
-  app.get("/objects/:objectPath(*)", isAuthenticated, async (req, res) => {
+  app.get("/objects/:objectPath(*)", isAuthenticated, async (req: any, res) => {
     const userId = req.user?.claims?.sub;
     const objectStorageService = new ObjectStorageService();
     try {
@@ -70,7 +70,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/workflows", isAuthenticated, async (req, res) => {
+  app.post("/api/workflows", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user?.claims?.sub;
       const workflowData = insertWorkflowSchema.parse({
@@ -143,7 +143,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/documents", isAuthenticated, async (req, res) => {
+  app.post("/api/documents", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user?.claims?.sub;
       
@@ -172,10 +172,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const stages = await storage.getWorkflowStages(document.workflowId);
       if (stages.length > 0) {
         const firstStage = stages[0];
-        await storage.updateDocument(document.id, {
+        await storage.updateDocument(document.id, updateDocumentSchema.parse({
           currentStageId: firstStage.id,
           status: "in_review",
-        });
+        }));
 
         // Send notification to approvers (simplified - would need user lookup by role)
         await storage.createEmailNotification({
@@ -220,7 +220,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Approval routes
-  app.post("/api/documents/:id/approve", isAuthenticated, async (req, res) => {
+  app.post("/api/documents/:id/approve", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user?.claims?.sub;
       const documentId = req.params.id;
@@ -250,28 +250,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (currentStageIndex < stages.length - 1) {
           // Move to next stage
           const nextStage = stages[currentStageIndex + 1];
-          await storage.updateDocument(documentId, {
+          await storage.updateDocument(documentId, updateDocumentSchema.parse({
             currentStageId: nextStage.id,
-          });
+          }));
         } else {
           // Final approval
           newStatus = "approved";
-          await storage.updateDocument(documentId, {
+          await storage.updateDocument(documentId, updateDocumentSchema.parse({
             status: newStatus,
             currentStageId: null,
-          });
+          }));
         }
       } else if (action === "rejected") {
         newStatus = "rejected";
-        await storage.updateDocument(documentId, {
+        await storage.updateDocument(documentId, updateDocumentSchema.parse({
           status: newStatus,
           currentStageId: null,
-        });
+        }));
       } else if (action === "changes_requested") {
         newStatus = "requires_changes";
-        await storage.updateDocument(documentId, {
+        await storage.updateDocument(documentId, updateDocumentSchema.parse({
           status: newStatus,
-        });
+        }));
       }
 
       // Create audit log
@@ -337,7 +337,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // User management routes (admin only)
   app.get("/api/users", isAuthenticated, async (req: any, res) => {
     try {
-      const currentUser = await storage.getUser(req.user.claims.sub);
+      const currentUser = await storage.getUser((req.user as any).claims.sub);
       if (currentUser?.role !== "admin") {
         return res.status(403).json({ message: "Access denied" });
       }
@@ -351,13 +351,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Email notification processing (background job)
-  app.post("/api/process-emails", isAuthenticated, async (req, res) => {
+  app.post("/api/process-emails", isAuthenticated, async (req: any, res) => {
     try {
       const pendingEmails = await storage.getPendingEmailNotifications();
       
       for (const email of pendingEmails) {
-        const success = await emailService.sendEmail({
-          to: email.recipientId, // This should be the actual email
+        // Get recipient's actual email address
+        const recipient = await storage.getUser(email.recipientId);
+        if (!recipient?.email) continue;
+        
+        const success = await sendEmail({
+          to: recipient.email,
           from: "noreply@flowdocs.com",
           subject: email.subject,
           html: email.body,
