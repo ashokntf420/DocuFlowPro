@@ -1,0 +1,380 @@
+import type { Express } from "express";
+import { createServer, type Server } from "http";
+import { storage } from "./storage";
+import { setupAuth, isAuthenticated } from "./replitAuth";
+import { ObjectStorageService, ObjectNotFoundError } from "./objectStorage";
+import { ObjectPermission } from "./objectAcl";
+import { emailService } from "./emailService";
+import { z } from "zod";
+import { insertWorkflowSchema, insertWorkflowStageSchema, insertDocumentSchema, insertApprovalSchema } from "@shared/schema";
+
+export async function registerRoutes(app: Express): Promise<Server> {
+  // Auth middleware
+  await setupAuth(app);
+
+  // Auth routes
+  app.get('/api/auth/user', isAuthenticated, async (req: any, res) => {
+    try {
+      const userId = req.user.claims.sub;
+      const user = await storage.getUser(userId);
+      res.json(user);
+    } catch (error) {
+      console.error("Error fetching user:", error);
+      res.status(500).json({ message: "Failed to fetch user" });
+    }
+  });
+
+  // Object storage routes for protected file uploading
+  app.get("/objects/:objectPath(*)", isAuthenticated, async (req, res) => {
+    const userId = req.user?.claims?.sub;
+    const objectStorageService = new ObjectStorageService();
+    try {
+      const objectFile = await objectStorageService.getObjectEntityFile(req.path);
+      const canAccess = await objectStorageService.canAccessObjectEntity({
+        objectFile,
+        userId: userId,
+        requestedPermission: ObjectPermission.READ,
+      });
+      if (!canAccess) {
+        return res.sendStatus(401);
+      }
+      objectStorageService.downloadObject(objectFile, res);
+    } catch (error) {
+      console.error("Error checking object access:", error);
+      if (error instanceof ObjectNotFoundError) {
+        return res.sendStatus(404);
+      }
+      return res.sendStatus(500);
+    }
+  });
+
+  app.post("/api/objects/upload", isAuthenticated, async (req, res) => {
+    const objectStorageService = new ObjectStorageService();
+    try {
+      const uploadURL = await objectStorageService.getObjectEntityUploadURL();
+      res.json({ uploadURL });
+    } catch (error) {
+      console.error("Error getting upload URL:", error);
+      res.status(500).json({ error: "Failed to get upload URL" });
+    }
+  });
+
+  // Workflow routes
+  app.get("/api/workflows", isAuthenticated, async (req, res) => {
+    try {
+      const workflows = await storage.getWorkflows();
+      res.json(workflows);
+    } catch (error) {
+      console.error("Error fetching workflows:", error);
+      res.status(500).json({ message: "Failed to fetch workflows" });
+    }
+  });
+
+  app.post("/api/workflows", isAuthenticated, async (req, res) => {
+    try {
+      const userId = req.user?.claims?.sub;
+      const workflowData = insertWorkflowSchema.parse({
+        ...req.body,
+        createdBy: userId,
+      });
+
+      const workflow = await storage.createWorkflow(workflowData);
+
+      // Create workflow stages
+      if (req.body.stages && Array.isArray(req.body.stages)) {
+        for (let i = 0; i < req.body.stages.length; i++) {
+          const stage = req.body.stages[i];
+          await storage.createWorkflowStage({
+            workflowId: workflow.id,
+            name: stage.name,
+            order: i + 1,
+            approverRole: stage.approverRole,
+            escalationHours: stage.escalationHours || 24,
+          });
+        }
+      }
+
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "workflow",
+        entityId: workflow.id,
+        action: "created",
+        userId,
+        changes: { name: workflow.name },
+      });
+
+      res.json(workflow);
+    } catch (error) {
+      console.error("Error creating workflow:", error);
+      res.status(500).json({ message: "Failed to create workflow" });
+    }
+  });
+
+  app.get("/api/workflows/:id", isAuthenticated, async (req, res) => {
+    try {
+      const workflow = await storage.getWorkflowById(req.params.id);
+      if (!workflow) {
+        return res.status(404).json({ message: "Workflow not found" });
+      }
+      
+      const stages = await storage.getWorkflowStages(workflow.id);
+      res.json({ ...workflow, stages });
+    } catch (error) {
+      console.error("Error fetching workflow:", error);
+      res.status(500).json({ message: "Failed to fetch workflow" });
+    }
+  });
+
+  // Document routes
+  app.get("/api/documents", isAuthenticated, async (req, res) => {
+    try {
+      const { status, submittedBy, workflowId } = req.query;
+      const filters: any = {};
+      
+      if (status) filters.status = status as string;
+      if (submittedBy) filters.submittedBy = submittedBy as string;
+      if (workflowId) filters.workflowId = workflowId as string;
+
+      const documents = await storage.getDocuments(filters);
+      res.json(documents);
+    } catch (error) {
+      console.error("Error fetching documents:", error);
+      res.status(500).json({ message: "Failed to fetch documents" });
+    }
+  });
+
+  app.post("/api/documents", isAuthenticated, async (req, res) => {
+    try {
+      const userId = req.user?.claims?.sub;
+      
+      if (!req.body.fileURL) {
+        return res.status(400).json({ error: "fileURL is required" });
+      }
+
+      const objectStorageService = new ObjectStorageService();
+      const filePath = await objectStorageService.trySetObjectEntityAclPolicy(
+        req.body.fileURL,
+        {
+          owner: userId,
+          visibility: "private",
+        }
+      );
+
+      const documentData = insertDocumentSchema.parse({
+        ...req.body,
+        filePath,
+        submittedBy: userId,
+      });
+
+      const document = await storage.createDocument(documentData);
+
+      // Get workflow and its first stage
+      const stages = await storage.getWorkflowStages(document.workflowId);
+      if (stages.length > 0) {
+        const firstStage = stages[0];
+        await storage.updateDocument(document.id, {
+          currentStageId: firstStage.id,
+          status: "in_review",
+        });
+
+        // Send notification to approvers (simplified - would need user lookup by role)
+        await storage.createEmailNotification({
+          recipientId: userId, // This should be the actual approver
+          subject: `New Document Pending Approval: ${document.name}`,
+          body: `A new document "${document.name}" has been submitted and requires your approval.`,
+          type: "task_assignment",
+        });
+      }
+
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "document",
+        entityId: document.id,
+        action: "submitted",
+        userId,
+        changes: { name: document.name, status: document.status },
+      });
+
+      res.json({ document, filePath });
+    } catch (error) {
+      console.error("Error creating document:", error);
+      res.status(500).json({ message: "Failed to create document" });
+    }
+  });
+
+  app.get("/api/documents/:id", isAuthenticated, async (req, res) => {
+    try {
+      const document = await storage.getDocumentById(req.params.id);
+      if (!document) {
+        return res.status(404).json({ message: "Document not found" });
+      }
+
+      const versions = await storage.getDocumentVersions(document.id);
+      const approvals = await storage.getApprovals(document.id);
+      
+      res.json({ ...document, versions, approvals });
+    } catch (error) {
+      console.error("Error fetching document:", error);
+      res.status(500).json({ message: "Failed to fetch document" });
+    }
+  });
+
+  // Approval routes
+  app.post("/api/documents/:id/approve", isAuthenticated, async (req, res) => {
+    try {
+      const userId = req.user?.claims?.sub;
+      const documentId = req.params.id;
+      const { action, comments } = req.body; // "approved", "rejected", "changes_requested"
+
+      const document = await storage.getDocumentById(documentId);
+      if (!document) {
+        return res.status(404).json({ message: "Document not found" });
+      }
+
+      // Create approval record
+      const approval = await storage.createApproval({
+        documentId,
+        stageId: document.currentStageId!,
+        approverId: userId,
+        action,
+        comments,
+      });
+
+      // Update document status
+      let newStatus = document.status;
+      if (action === "approved") {
+        // Check if there are more stages
+        const stages = await storage.getWorkflowStages(document.workflowId);
+        const currentStageIndex = stages.findIndex(s => s.id === document.currentStageId);
+        
+        if (currentStageIndex < stages.length - 1) {
+          // Move to next stage
+          const nextStage = stages[currentStageIndex + 1];
+          await storage.updateDocument(documentId, {
+            currentStageId: nextStage.id,
+          });
+        } else {
+          // Final approval
+          newStatus = "approved";
+          await storage.updateDocument(documentId, {
+            status: newStatus,
+            currentStageId: null,
+          });
+        }
+      } else if (action === "rejected") {
+        newStatus = "rejected";
+        await storage.updateDocument(documentId, {
+          status: newStatus,
+          currentStageId: null,
+        });
+      } else if (action === "changes_requested") {
+        newStatus = "requires_changes";
+        await storage.updateDocument(documentId, {
+          status: newStatus,
+        });
+      }
+
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "document",
+        entityId: documentId,
+        action: `${action}_by_approver`,
+        userId,
+        changes: { status: newStatus, comments },
+      });
+
+      // Send notification to document submitter
+      const submitter = await storage.getUser(document.submittedBy);
+      if (submitter?.email) {
+        const approver = await storage.getUser(userId);
+        await emailService.sendApprovalNotificationEmail(
+          submitter.email,
+          document.name,
+          action,
+          `${approver?.firstName} ${approver?.lastName}`
+        );
+      }
+
+      res.json({ success: true, approval });
+    } catch (error) {
+      console.error("Error processing approval:", error);
+      res.status(500).json({ message: "Failed to process approval" });
+    }
+  });
+
+  // Dashboard routes
+  app.get("/api/dashboard/stats", isAuthenticated, async (req, res) => {
+    try {
+      const userId = req.user?.claims?.sub;
+      const stats = await storage.getDashboardStats(userId);
+      res.json(stats);
+    } catch (error) {
+      console.error("Error fetching dashboard stats:", error);
+      res.status(500).json({ message: "Failed to fetch dashboard stats" });
+    }
+  });
+
+  app.get("/api/dashboard/pending-approvals", isAuthenticated, async (req, res) => {
+    try {
+      const pendingApprovals = await storage.getPendingApprovals();
+      res.json(pendingApprovals);
+    } catch (error) {
+      console.error("Error fetching pending approvals:", error);
+      res.status(500).json({ message: "Failed to fetch pending approvals" });
+    }
+  });
+
+  app.get("/api/dashboard/recent-activity", isAuthenticated, async (req, res) => {
+    try {
+      const recentActivity = await storage.getAuditLogs();
+      res.json(recentActivity);
+    } catch (error) {
+      console.error("Error fetching recent activity:", error);
+      res.status(500).json({ message: "Failed to fetch recent activity" });
+    }
+  });
+
+  // User management routes (admin only)
+  app.get("/api/users", isAuthenticated, async (req: any, res) => {
+    try {
+      const currentUser = await storage.getUser(req.user.claims.sub);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      // This would need a proper users list endpoint in storage
+      res.json([]);
+    } catch (error) {
+      console.error("Error fetching users:", error);
+      res.status(500).json({ message: "Failed to fetch users" });
+    }
+  });
+
+  // Email notification processing (background job)
+  app.post("/api/process-emails", isAuthenticated, async (req, res) => {
+    try {
+      const pendingEmails = await storage.getPendingEmailNotifications();
+      
+      for (const email of pendingEmails) {
+        const success = await emailService.sendEmail({
+          to: email.recipientId, // This should be the actual email
+          from: "noreply@flowdocs.com",
+          subject: email.subject,
+          html: email.body,
+        });
+
+        if (success) {
+          await storage.markEmailAsSent(email.id);
+        }
+      }
+
+      res.json({ processed: pendingEmails.length });
+    } catch (error) {
+      console.error("Error processing emails:", error);
+      res.status(500).json({ message: "Failed to process emails" });
+    }
+  });
+
+  const httpServer = createServer(app);
+  return httpServer;
+}
