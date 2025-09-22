@@ -358,21 +358,36 @@ export async function registerRoutes(app: Express): Promise<Server> {
       for (const email of pendingEmails) {
         // Get recipient's actual email address
         const recipient = await storage.getUser(email.recipientId);
-        if (!recipient?.email) continue;
+        if (!recipient?.email) {
+          console.log('Skipping email notification - no recipient email for user:', email.recipientId);
+          continue;
+        }
+        
+        console.log('Processing email notification:', {
+          id: email.id,
+          to: recipient.email,
+          subject: email.subject,
+          type: email.type
+        });
         
         const success = await sendEmail({
           to: recipient.email,
-          from: "noreply@flowdocs.com",
+          from: process.env.FROM_EMAIL || "noreply@example.com",
           subject: email.subject,
           html: email.body,
         });
 
         if (success) {
+          console.log('Email sent successfully, marking as sent:', email.id);
           await storage.markEmailAsSent(email.id);
+        } else {
+          console.error('Email failed to send, leaving as pending:', email.id);
         }
       }
 
-      res.json({ processed: pendingEmails.length });
+      const successCount = await storage.getPendingEmailNotifications().then(emails => pendingEmails.length - emails.length);
+      console.log(`Email processing completed. Processed: ${pendingEmails.length}, Success: ${successCount}`);
+      res.json({ processed: pendingEmails.length, successful: successCount });
     } catch (error) {
       console.error("Error processing emails:", error);
       res.status(500).json({ message: "Failed to process emails" });

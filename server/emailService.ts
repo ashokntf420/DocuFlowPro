@@ -17,16 +17,34 @@ interface EmailParams {
 
 export async function sendEmail(params: EmailParams): Promise<boolean> {
   try {
-    await mailService.send({
+    console.log('Attempting to send email:', {
       to: params.to,
       from: params.from || "noreply@flowdocs.com",
       subject: params.subject,
-      text: params.text || undefined,
-      html: params.html,
+      hasHtml: !!params.html,
+      hasText: !!params.text
     });
+    
+    const emailData = {
+      to: params.to,
+      from: params.from || "noreply@flowdocs.com",
+      subject: params.subject,
+      ...(params.html && { html: params.html }),
+      ...(params.text && { text: params.text })
+    };
+    
+    await mailService.send(emailData);
+    console.log('Email sent successfully to:', params.to);
     return true;
-  } catch (error) {
-    console.error('SendGrid email error:', error);
+  } catch (error: any) {
+    console.error('SendGrid email error details:', {
+      message: error.message,
+      code: error.code,
+      statusCode: error.response?.statusCode,
+      body: error.response?.body,
+      to: params.to,
+      from: params.from || "noreply@flowdocs.com"
+    });
     return false;
   }
 }
