@@ -29,7 +29,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Badge } from '@/components/ui/badge';
-import { Save, Play, Plus, Trash2, Settings, GitBranch, CheckCircle } from 'lucide-react';
+import { Save, Play, Plus, Trash2, Settings, GitBranch, CheckCircle, X } from 'lucide-react';
 
 // Import ReactFlow styles
 import 'reactflow/dist/style.css';
@@ -58,6 +58,15 @@ interface WorkflowConnection {
   condition?: any;
 }
 
+interface WorkflowCondition {
+  id?: string;
+  type: 'field_equals' | 'field_contains' | 'user_role' | 'document_type' | 'priority_level' | 'department' | 'custom';
+  field?: string;
+  operator: 'equals' | 'not_equals' | 'contains' | 'not_contains' | 'greater_than' | 'less_than';
+  value: string;
+  logicOperator?: 'AND' | 'OR';
+}
+
 // Custom node components
 const ApprovalNode = ({ data }: any) => (
   <div className="px-4 py-2 shadow-lg rounded-md bg-white border-2 border-blue-500">
@@ -71,17 +80,39 @@ const ApprovalNode = ({ data }: any) => (
   </div>
 );
 
-const ConditionNode = ({ data }: any) => (
-  <div className="px-4 py-2 shadow-lg rounded-md bg-white border-2 border-yellow-500">
-    <div className="flex items-center">
-      <GitBranch className="w-4 h-4 mr-2 text-yellow-500" />
-      <div>
-        <div className="text-sm font-bold">{data.label}</div>
-        <div className="text-xs text-gray-500">Decision Point</div>
+const ConditionNode = ({ data }: any) => {
+  // Extract conditions from node data
+  const nodeConditions = data.conditions || [];
+  const conditionCount = nodeConditions.length;
+  
+  // Create preview text from first condition
+  let previewText = "Decision Point";
+  if (conditionCount > 0) {
+    const firstCondition = nodeConditions[0];
+    previewText = conditionCount === 1 
+      ? `${firstCondition.field} ${firstCondition.operator} ${firstCondition.value}`
+      : `${firstCondition.field} ${firstCondition.operator} ${firstCondition.value} +${conditionCount - 1} more`;
+  }
+  
+  return (
+    <div className="px-4 py-2 shadow-lg rounded-md bg-white border-2 border-yellow-500">
+      <div className="flex items-center">
+        <GitBranch className="w-4 h-4 mr-2 text-yellow-500" />
+        <div>
+          <div className="text-sm font-bold">{data.label}</div>
+          <div className="text-xs text-gray-500">
+            {conditionCount > 0 ? `${conditionCount} condition${conditionCount > 1 ? 's' : ''}` : 'No conditions'}
+          </div>
+          {conditionCount > 0 && (
+            <div className="text-xs text-gray-600 mt-1 max-w-48 truncate">
+              {previewText}
+            </div>
+          )}
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};
 
 const StartNode = ({ data }: any) => (
   <div className="px-4 py-2 shadow-lg rounded-full bg-green-100 border-2 border-green-500">
@@ -124,6 +155,8 @@ function WorkflowDesignerContent() {
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [showMiniMap, setShowMiniMap] = useState(true);
   const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus>('draft');
+  const [selectedNode, setSelectedNode] = useState<any>(null);
+  const [conditions, setConditions] = useState<Record<string, WorkflowCondition[]>>({});
 
   // Fetch workflow data
   const { data: workflow, isLoading } = useQuery({
@@ -190,18 +223,28 @@ function WorkflowDesignerContent() {
       const status: WorkflowStatus = (workflow?.status as WorkflowStatus) || 'draft';
       setWorkflowStatus(status);
       
+      // Build conditions map for all nodes
+      const nodeConditionsMap: Record<string, WorkflowCondition[]> = {};
+      
       // Convert workflow nodes to React Flow nodes
-      const flowNodes = workflow?.nodes?.map((node: WorkflowNode) => ({
-        id: node.id,
-        type: node.type,
-        position: node.position || { x: 100, y: 100 },
-        data: { 
-          label: node.name,
+      const flowNodes = workflow?.nodes?.map((node: WorkflowNode) => {
+        // Extract conditions from node config or use empty array
+        const nodeConditions = node.config?.conditions || [];
+        nodeConditionsMap[node.id] = nodeConditions;
+        
+        return {
+          id: node.id,
           type: node.type,
-          approverRole: node.approverRole,
-          escalationHours: node.escalationHours,
-        },
-      })) || [];
+          position: node.position || { x: 100, y: 100 },
+          data: { 
+            label: node.name,
+            type: node.type,
+            approverRole: node.approverRole,
+            escalationHours: node.escalationHours,
+            conditions: nodeConditions, // Include condition data
+          },
+        };
+      }) || [];
 
       // Convert workflow connections to React Flow edges
       const flowEdges = workflow?.connections?.map((conn: WorkflowConnection) => ({
@@ -214,6 +257,8 @@ function WorkflowDesignerContent() {
         },
       })) || [];
 
+      // Initialize conditions state from loaded data
+      setConditions(nodeConditionsMap);
       setNodes(flowNodes);
       setEdges(flowEdges);
     }
@@ -254,10 +299,246 @@ function WorkflowDesignerContent() {
       markerEnd: {
         type: MarkerType.ArrowClosed,
       },
+      label: '', // Will be set based on condition outcomes
     };
     setEdges((eds) => addEdge(newEdge, eds));
     setIsModified(true);
   }, [setEdges]);
+  
+  // Handle node selection
+  const onNodeClick = useCallback((event: React.MouseEvent, node: any) => {
+    setSelectedNode(node);
+  }, []);
+  
+  // Hydrate conditions state when a condition node is selected
+  useEffect(() => {
+    if (selectedNode?.type === 'condition' && selectedNode?.data?.conditions) {
+      // Ensure conditions state reflects the selected node's data
+      setConditions(prev => ({
+        ...prev,
+        [selectedNode.id]: selectedNode.data.conditions || []
+      }));
+    }
+  }, [selectedNode]);
+  
+  // Handle deselection when clicking on canvas
+  const onPaneClick = useCallback(() => {
+    setSelectedNode(null);
+  }, []);
+  
+  // Condition management functions
+  const addCondition = useCallback((nodeId: string) => {
+    const newCondition: WorkflowCondition = {
+      type: 'field_equals',
+      field: '',
+      operator: 'equals',
+      value: '',
+      logicOperator: 'AND'
+    };
+    
+    setConditions(prev => {
+      const newConditions = [...(prev[nodeId] || []), newCondition];
+      
+      // Update node data to reflect condition changes
+      setNodes(currentNodes => 
+        currentNodes.map(node => 
+          node.id === nodeId ? {
+            ...node,
+            data: { ...node.data, conditions: newConditions }
+          } : node
+        )
+      );
+      
+      return {
+        ...prev,
+        [nodeId]: newConditions
+      };
+    });
+    setIsModified(true);
+  }, [setNodes]);
+  
+  const updateCondition = useCallback((nodeId: string, index: number, updatedCondition: Partial<WorkflowCondition>) => {
+    setConditions(prev => {
+      const nodeConditions = prev[nodeId] || [];
+      const newConditions = [...nodeConditions];
+      newConditions[index] = { ...newConditions[index], ...updatedCondition };
+      
+      // Update node data to reflect condition changes
+      setNodes(currentNodes => 
+        currentNodes.map(node => 
+          node.id === nodeId ? {
+            ...node,
+            data: { ...node.data, conditions: newConditions }
+          } : node
+        )
+      );
+      
+      return {
+        ...prev,
+        [nodeId]: newConditions
+      };
+    });
+    setIsModified(true);
+  }, [setNodes]);
+  
+  const removeCondition = useCallback((nodeId: string, index: number) => {
+    setConditions(prev => {
+      const nodeConditions = prev[nodeId] || [];
+      const newConditions = nodeConditions.filter((_, i) => i !== index);
+      
+      // Update node data to reflect condition changes
+      setNodes(currentNodes => 
+        currentNodes.map(node => 
+          node.id === nodeId ? {
+            ...node,
+            data: { ...node.data, conditions: newConditions }
+          } : node
+        )
+      );
+      
+      return {
+        ...prev,
+        [nodeId]: newConditions
+      };
+    });
+    setIsModified(true);
+  }, [setNodes]);
+  
+  // Condition Rule Builder Component
+  const ConditionRuleBuilder = ({ nodeId }: { nodeId: string }) => {
+    const nodeConditions = conditions[nodeId] || [];
+    
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm flex items-center justify-between">
+            <span>Condition Rules</span>
+            <Button 
+              variant="outline" 
+              size="sm" 
+              onClick={() => addCondition(nodeId)}
+              data-testid="button-add-condition"
+            >
+              <Plus className="w-3 h-3 mr-1" /> Add Rule
+            </Button>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {nodeConditions.length === 0 ? (
+            <div className="text-sm text-gray-500 text-center py-4">
+              No conditions defined. Click "Add Rule" to create your first condition.
+            </div>
+          ) : (
+            nodeConditions.map((condition, index) => (
+              <div key={index} className="border rounded-lg p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-gray-600">Rule {index + 1}</span>
+                  <Button 
+                    variant="ghost" 
+                    size="sm" 
+                    onClick={() => removeCondition(nodeId, index)}
+                    className="h-6 w-6 p-0"
+                    data-testid={`button-remove-condition-${index}`}
+                  >
+                    <X className="w-3 h-3" />
+                  </Button>
+                </div>
+                
+                <div className="space-y-2">
+                  <div>
+                    <label className="text-xs font-medium">Condition Type</label>
+                    <Select 
+                      value={condition.type} 
+                      onValueChange={(value: any) => updateCondition(nodeId, index, { type: value })}
+                    >
+                      <SelectTrigger className="h-8">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="field_equals">Field Equals</SelectItem>
+                        <SelectItem value="field_contains">Field Contains</SelectItem>
+                        <SelectItem value="user_role">User Role</SelectItem>
+                        <SelectItem value="document_type">Document Type</SelectItem>
+                        <SelectItem value="priority_level">Priority Level</SelectItem>
+                        <SelectItem value="department">Department</SelectItem>
+                        <SelectItem value="custom">Custom</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  
+                  <div>
+                    <label className="text-xs font-medium">Field</label>
+                    <Input
+                      placeholder="e.g., amount, department, priority"
+                      value={condition.field || ''}
+                      onChange={(e) => updateCondition(nodeId, index, { field: e.target.value })}
+                      className="h-8"
+                      data-testid={`input-condition-field-${index}`}
+                    />
+                  </div>
+                  
+                  <div>
+                    <label className="text-xs font-medium">Operator</label>
+                    <Select 
+                      value={condition.operator} 
+                      onValueChange={(value: any) => updateCondition(nodeId, index, { operator: value })}
+                    >
+                      <SelectTrigger className="h-8">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="equals">Equals</SelectItem>
+                        <SelectItem value="not_equals">Not Equals</SelectItem>
+                        <SelectItem value="contains">Contains</SelectItem>
+                        <SelectItem value="not_contains">Not Contains</SelectItem>
+                        <SelectItem value="greater_than">Greater Than</SelectItem>
+                        <SelectItem value="less_than">Less Than</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  
+                  <div>
+                    <label className="text-xs font-medium">Value</label>
+                    <Input
+                      placeholder="Comparison value"
+                      value={condition.value}
+                      onChange={(e) => updateCondition(nodeId, index, { value: e.target.value })}
+                      className="h-8"
+                      data-testid={`input-condition-value-${index}`}
+                    />
+                  </div>
+                  
+                  {index < nodeConditions.length - 1 && (
+                    <div>
+                      <label className="text-xs font-medium">Logic Operator</label>
+                      <Select 
+                        value={condition.logicOperator || 'AND'} 
+                        onValueChange={(value: any) => updateCondition(nodeId, index, { logicOperator: value })}
+                      >
+                        <SelectTrigger className="h-8">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="AND">AND</SelectItem>
+                          <SelectItem value="OR">OR</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+          
+          {nodeConditions.length > 0 && (
+            <div className="text-xs text-gray-600 bg-blue-50 p-2 rounded">
+              <strong>Preview:</strong> Documents will proceed if {nodeConditions.length === 1 ? 'this condition is' : 'these conditions are'} met.
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
 
   const onNodeDragStop = useCallback(() => {
     setIsModified(true);
@@ -293,8 +574,9 @@ function WorkflowDesignerContent() {
         y: event.clientY,
       });
 
+      const nodeId = `node-${Date.now()}`;
       const newNode = {
-        id: `node-${Date.now()}`,
+        id: nodeId,
         type,
         position,
         data: { 
@@ -302,6 +584,7 @@ function WorkflowDesignerContent() {
           type,
           approverRole: type === 'approval' ? 'approver' : undefined,
           escalationHours: type === 'approval' ? 24 : undefined,
+          conditions: [],
         },
       };
 
@@ -409,6 +692,11 @@ function WorkflowDesignerContent() {
         position: node.position,
         approverRole: node.data.approverRole,
         escalationHours: node.data.escalationHours,
+        // Include condition data for condition nodes
+        config: { 
+          ...(node.data.config || {}), 
+          conditions: node.data.conditions || [] 
+        },
       }));
 
       const workflowConnections = edges.map(edge => ({
@@ -509,7 +797,7 @@ function WorkflowDesignerContent() {
         
         <div className="flex-1 flex">
           {/* Node Palette */}
-          <div className="w-64 bg-card border-r p-4">
+          <div className="w-64 bg-card border-r p-4 overflow-y-auto">
             <Card>
               <CardHeader>
                 <CardTitle className="text-sm">Workflow Properties</CardTitle>
@@ -529,6 +817,13 @@ function WorkflowDesignerContent() {
                 </div>
               </CardContent>
             </Card>
+            
+            {/* Condition Rule Builder - appears when condition node is selected */}
+            {selectedNode?.type === 'condition' && (
+              <div className="mt-4">
+                <ConditionRuleBuilder nodeId={selectedNode.id} />
+              </div>
+            )}
 
             <Card className="mt-4">
               <CardHeader>
@@ -607,6 +902,8 @@ function WorkflowDesignerContent() {
               onDragOver={onDragOver}
               onNodeDragStop={onNodeDragStop}
               onNodeDrag={onNodeDrag}
+              onNodeClick={onNodeClick}
+              onPaneClick={onPaneClick}
               nodeTypes={nodeTypes}
               fitView
               snapToGrid={snapToGrid}
