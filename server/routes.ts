@@ -239,6 +239,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  app.patch("/api/workflows/:id/status", isAuthenticated, async (req: any, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+      const userId = req.user?.claims?.sub;
+      
+      // Check if user is admin
+      const currentUser = await storage.getUser(userId);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Only admins can modify workflow status" });
+      }
+
+      // Validate status value
+      if (!['draft', 'published', 'active', 'inactive'].includes(status)) {
+        return res.status(400).json({ message: "Invalid status value" });
+      }
+
+      // Update workflow status
+      const updatedWorkflow = await storage.updateWorkflow(id, { status });
+      
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "workflow",
+        entityId: id,
+        action: "status_updated",
+        userId,
+        changes: { status },
+      });
+      
+      res.json({ success: true, workflow: updatedWorkflow });
+    } catch (error) {
+      console.error("Error updating workflow status:", error);
+      res.status(500).json({ message: "Failed to update workflow status" });
+    }
+  });
+
   // Workflow nodes API
   app.post("/api/workflows/:workflowId/nodes", isAuthenticated, async (req: any, res) => {
     try {

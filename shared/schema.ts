@@ -37,7 +37,7 @@ export const documentStatusEnum = pgEnum("document_status", [
 ]);
 
 // Workflow status enum
-export const workflowStatusEnum = pgEnum("workflow_status", ["active", "inactive"]);
+export const workflowStatusEnum = pgEnum("workflow_status", ["draft", "published", "active", "inactive"]);
 
 // Priority enum
 export const priorityEnum = pgEnum("priority", ["low", "medium", "high"]);
@@ -81,7 +81,7 @@ export const workflows = pgTable("workflows", {
   name: varchar("name").notNull(),
   description: text("description"),
   department: varchar("department"),
-  status: workflowStatusEnum("status").default("active").notNull(),
+  status: workflowStatusEnum("status").default("draft").notNull(),
   createdBy: varchar("created_by").references(() => users.id).notNull(),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),

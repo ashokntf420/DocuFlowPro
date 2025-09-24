@@ -34,6 +34,9 @@ import { Save, Play, Plus, Trash2, Settings, GitBranch, CheckCircle } from 'luci
 // Import ReactFlow styles
 import 'reactflow/dist/style.css';
 
+// Import workflow status type from shared schema
+type WorkflowStatus = 'draft' | 'published' | 'active' | 'inactive';
+
 interface WorkflowNode {
   id: string;
   workflowId: string;
@@ -120,6 +123,7 @@ function WorkflowDesignerContent() {
   const [isModified, setIsModified] = useState(false);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [showMiniMap, setShowMiniMap] = useState(true);
+  const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus>('draft');
 
   // Fetch workflow data
   const { data: workflow, isLoading } = useQuery({
@@ -154,10 +158,37 @@ function WorkflowDesignerContent() {
     },
   });
 
+  // Publish/Unpublish workflow mutation
+  const publishWorkflowMutation = useMutation({
+    mutationFn: async (action: 'publish' | 'unpublish') => {
+      const newStatus: WorkflowStatus = action === 'publish' ? 'published' : 'draft';
+      return apiRequest('PATCH', `/api/workflows/${id}/status`, { status: newStatus });
+    },
+    onSuccess: (_, action) => {
+      const newStatus = action === 'publish' ? 'published' : 'draft';
+      setWorkflowStatus(newStatus);
+      toast({
+        title: 'Success',
+        description: `Workflow ${action === 'publish' ? 'published' : 'unpublished'} successfully`,
+      });
+      queryClient.invalidateQueries({ queryKey: ['/api/workflows', id] });
+      queryClient.invalidateQueries({ queryKey: ['/api/workflows'] });
+    },
+    onError: (error: any) => {
+      toast({
+        title: 'Error',
+        description: error.message || 'Failed to update workflow status',
+        variant: 'destructive',
+      });
+    },
+  });
+
   // Initialize workflow data
   useEffect(() => {
     if (workflow) {
       setWorkflowName(workflow?.name || '');
+      const status: WorkflowStatus = (workflow?.status as WorkflowStatus) || 'draft';
+      setWorkflowStatus(status);
       
       // Convert workflow nodes to React Flow nodes
       const flowNodes = workflow?.nodes?.map((node: WorkflowNode) => ({
@@ -418,8 +449,23 @@ function WorkflowDesignerContent() {
       
       <div className="flex-1 flex flex-col overflow-hidden">
         <Header 
-          title="Workflow Designer"
-          subtitle="Design advanced workflows with conditional logic"
+          title={<div className="flex items-center gap-2">
+            Workflow Designer
+            <Badge 
+              variant={workflowStatus === 'published' ? 'default' : 'outline'}
+              className={workflowStatus === 'published' 
+                ? 'bg-green-100 text-green-800 border-green-200' 
+                : 'bg-yellow-100 text-yellow-800 border-yellow-200'
+              }
+              data-testid="workflow-status-badge"
+            >
+              {workflowStatus === 'published' ? '✅ Published' : '📝 Draft'}
+            </Badge>
+          </div>}
+          subtitle={workflowStatus === 'published' 
+            ? 'This workflow is live and processing documents'
+            : 'Design advanced workflows with conditional logic - Save and publish when ready'
+          }
           actions={
             <div className="flex gap-2">
               <Button
@@ -430,6 +476,29 @@ function WorkflowDesignerContent() {
                 <Save className="w-4 h-4 mr-2" />
                 {saveWorkflowMutation.isPending ? 'Saving...' : 'Save'}
               </Button>
+              
+              {(workflowStatus === 'draft' || workflowStatus === 'active' || !workflowStatus) ? (
+                <Button 
+                  onClick={() => publishWorkflowMutation.mutate('publish')}
+                  disabled={isModified || publishWorkflowMutation.isPending}
+                  className="bg-green-600 hover:bg-green-700"
+                  data-testid="button-publish-workflow"
+                >
+                  <CheckCircle className="w-4 h-4 mr-2" />
+                  {publishWorkflowMutation.isPending ? 'Publishing...' : 'Publish'}
+                </Button>
+              ) : (
+                <Button 
+                  variant="outline"
+                  onClick={() => publishWorkflowMutation.mutate('unpublish')}
+                  disabled={publishWorkflowMutation.isPending}
+                  data-testid="button-unpublish-workflow"
+                >
+                  <Settings className="w-4 h-4 mr-2" />
+                  {publishWorkflowMutation.isPending ? 'Unpublishing...' : 'Unpublish'}
+                </Button>
+              )}
+              
               <Button variant="outline" data-testid="button-test-workflow">
                 <Play className="w-4 h-4 mr-2" />
                 Test Workflow
