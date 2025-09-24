@@ -9,12 +9,15 @@ import ReactFlow, {
   useEdgesState,
   Controls,
   Background,
+  BackgroundVariant,
+  MiniMap,
   Connection,
   EdgeChange,
   NodeChange,
   useReactFlow,
   ReactFlowProvider,
   MarkerType,
+  Panel,
 } from 'reactflow';
 import { useAuth } from '@/hooks/useAuth';
 import { useToast } from '@/hooks/use-toast';
@@ -115,6 +118,8 @@ function WorkflowDesignerContent() {
   const [selectedNodeType, setSelectedNodeType] = useState('approval');
   const [workflowName, setWorkflowName] = useState('');
   const [isModified, setIsModified] = useState(false);
+  const [snapToGrid, setSnapToGrid] = useState(true);
+  const [showMiniMap, setShowMiniMap] = useState(true);
 
   // Fetch workflow data
   const { data: workflow, isLoading } = useQuery({
@@ -152,10 +157,10 @@ function WorkflowDesignerContent() {
   // Initialize workflow data
   useEffect(() => {
     if (workflow) {
-      setWorkflowName(workflow.name);
+      setWorkflowName(workflow?.name || '');
       
       // Convert workflow nodes to React Flow nodes
-      const flowNodes = workflow.nodes?.map((node: WorkflowNode) => ({
+      const flowNodes = workflow?.nodes?.map((node: WorkflowNode) => ({
         id: node.id,
         type: node.type,
         position: node.position || { x: 100, y: 100 },
@@ -168,7 +173,7 @@ function WorkflowDesignerContent() {
       })) || [];
 
       // Convert workflow connections to React Flow edges
-      const flowEdges = workflow.connections?.map((conn: WorkflowConnection) => ({
+      const flowEdges = workflow?.connections?.map((conn: WorkflowConnection) => ({
         id: conn.id,
         source: conn.sourceNodeId,
         target: conn.targetNodeId,
@@ -227,6 +232,17 @@ function WorkflowDesignerContent() {
     setIsModified(true);
   }, []);
 
+  // Snap to grid functionality
+  const onNodeDrag = useCallback((_: any, node: Node) => {
+    if (snapToGrid) {
+      const gridSize = 20;
+      node.position = {
+        x: Math.round(node.position.x / gridSize) * gridSize,
+        y: Math.round(node.position.y / gridSize) * gridSize,
+      };
+    }
+  }, [snapToGrid]);
+
   const onDragOver = useCallback((event: React.DragEvent) => {
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
@@ -269,8 +285,91 @@ function WorkflowDesignerContent() {
     event.dataTransfer.effectAllowed = 'move';
   };
 
+  // Workflow validation functions
+  const validateWorkflow = () => {
+    const validationErrors: string[] = [];
+
+    // Check for single start node
+    const startNodes = nodes.filter(node => node.type === 'start');
+    if (startNodes.length === 0) {
+      validationErrors.push('Workflow must have exactly one Start node');
+    } else if (startNodes.length > 1) {
+      validationErrors.push('Workflow can only have one Start node');
+    }
+
+    // Check for at least one end node
+    const endNodes = nodes.filter(node => node.type === 'end');
+    if (endNodes.length === 0) {
+      validationErrors.push('Workflow must have at least one End node');
+    }
+
+    // Check for orphaned nodes (nodes without connections)
+    if (nodes.length > 1) {
+      const connectedNodeIds = new Set();
+      edges.forEach(edge => {
+        connectedNodeIds.add(edge.source);
+        connectedNodeIds.add(edge.target);
+      });
+      
+      const orphanedNodes = nodes.filter(node => 
+        !connectedNodeIds.has(node.id) && nodes.length > 1
+      );
+      
+      if (orphanedNodes.length > 0) {
+        validationErrors.push(`${orphanedNodes.length} node(s) are not connected to the workflow`);
+      }
+    }
+
+    // Check for unreachable end nodes
+    if (startNodes.length === 1 && endNodes.length > 0) {
+      const reachableNodes = getReachableNodes(startNodes[0].id, edges);
+      const unreachableEndNodes = endNodes.filter(endNode => 
+        !reachableNodes.has(endNode.id)
+      );
+      
+      if (unreachableEndNodes.length > 0) {
+        validationErrors.push(`${unreachableEndNodes.length} End node(s) are unreachable from Start`);
+      }
+    }
+
+    return validationErrors;
+  };
+
+  // Helper function to find reachable nodes from a start point
+  const getReachableNodes = (startNodeId: string, edges: any[]) => {
+    const reachable = new Set<string>();
+    const queue = [startNodeId];
+    
+    while (queue.length > 0) {
+      const currentNodeId = queue.shift()!;
+      if (reachable.has(currentNodeId)) continue;
+      
+      reachable.add(currentNodeId);
+      
+      // Find all nodes connected from this node
+      edges.forEach(edge => {
+        if (edge.source === currentNodeId && !reachable.has(edge.target)) {
+          queue.push(edge.target);
+        }
+      });
+    }
+    
+    return reachable;
+  };
+
   const handleSave = async () => {
     try {
+      // Validate workflow structure before saving
+      const validationErrors = validateWorkflow();
+      if (validationErrors.length > 0) {
+        toast({
+          title: 'Validation Error',
+          description: validationErrors.join('. '),
+          variant: 'destructive',
+        });
+        return;
+      }
+
       // Convert React Flow data back to workflow data
       const workflowNodes = nodes.map(node => ({
         id: node.id, // Preserve the node ID for upsert logic
@@ -438,12 +537,56 @@ function WorkflowDesignerContent() {
               onDrop={onDrop}
               onDragOver={onDragOver}
               onNodeDragStop={onNodeDragStop}
+              onNodeDrag={onNodeDrag}
               nodeTypes={nodeTypes}
               fitView
+              snapToGrid={snapToGrid}
+              snapGrid={[20, 20]}
               data-testid="workflow-canvas"
             >
-              <Controls data-testid="workflow-controls" />
-              <Background variant="dots" gap={20} size={1} />
+              <Controls data-testid="workflow-controls" showInteractive={false} />
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1} />
+              {showMiniMap && (
+                <MiniMap 
+                  nodeStrokeColor={(n) => {
+                    if (n.type === 'start') return '#22c55e';
+                    if (n.type === 'end') return '#ef4444';
+                    if (n.type === 'approval') return '#3b82f6';
+                    if (n.type === 'condition') return '#eab308';
+                    return '#6b7280';
+                  }}
+                  nodeColor={(n) => {
+                    if (n.type === 'start') return '#dcfce7';
+                    if (n.type === 'end') return '#fecaca';
+                    if (n.type === 'approval') return '#dbeafe';
+                    if (n.type === 'condition') return '#fef3c7';
+                    return '#f3f4f6';
+                  }}
+                  nodeBorderRadius={8}
+                  position="bottom-right"
+                  data-testid="workflow-minimap"
+                />
+              )}
+              <Panel position="top-right" className="flex gap-2">
+                <Button 
+                  variant="outline" 
+                  size="sm"
+                  onClick={() => setSnapToGrid(!snapToGrid)}
+                  className={snapToGrid ? 'bg-blue-50' : ''}
+                  data-testid="toggle-snap-to-grid"
+                >
+                  📐 Grid: {snapToGrid ? 'ON' : 'OFF'}
+                </Button>
+                <Button 
+                  variant="outline" 
+                  size="sm"
+                  onClick={() => setShowMiniMap(!showMiniMap)}
+                  className={showMiniMap ? 'bg-blue-50' : ''}
+                  data-testid="toggle-minimap"
+                >
+                  🗺️ Map: {showMiniMap ? 'ON' : 'OFF'}
+                </Button>
+              </Panel>
             </ReactFlow>
           </div>
         </div>
