@@ -86,7 +86,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const workflow = await storage.createWorkflow(workflowData);
 
-      // Create workflow stages
+      // Create workflow stages (legacy support)
       if (req.body.stages && Array.isArray(req.body.stages)) {
         for (let i = 0; i < req.body.stages.length; i++) {
           const stage = req.body.stages[i];
@@ -96,6 +96,35 @@ export async function registerRoutes(app: Express): Promise<Server> {
             order: i + 1,
             approverRole: stage.approverRole,
             escalationHours: stage.escalationHours || 24,
+          });
+        }
+      }
+
+      // Create workflow nodes (graph-based workflow)
+      if (req.body.nodes && Array.isArray(req.body.nodes)) {
+        for (const nodeData of req.body.nodes) {
+          await storage.createWorkflowNode({
+            id: nodeData.id, // Use the frontend-provided ID
+            workflowId: workflow.id,
+            type: nodeData.type,
+            name: nodeData.name,
+            description: nodeData.description,
+            position: nodeData.position,
+            config: nodeData.config,
+            approverRole: nodeData.approverRole,
+            escalationHours: nodeData.escalationHours,
+          });
+        }
+      }
+
+      // Create workflow connections (graph-based workflow)
+      if (req.body.connections && Array.isArray(req.body.connections)) {
+        for (const connData of req.body.connections) {
+          await storage.createWorkflowConnection({
+            workflowId: workflow.id,
+            sourceNodeId: connData.sourceNodeId,
+            targetNodeId: connData.targetNodeId,
+            label: connData.label,
           });
         }
       }
@@ -453,11 +482,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       };
 
       // Try graph-based initialization first (new approach)
+      console.log(`[Graph Traversal] Looking for start node in workflow ${document.workflowId}`);
       const startNode = await storage.getStartNode(document.workflowId);
+      console.log(`[Graph Traversal] Start node found:`, startNode ? { id: startNode.id, type: startNode.type, name: startNode.name } : null);
       
       if (startNode) {
         // Graph-based workflow - traverse from Start to first approval node
+        console.log(`[Graph Traversal] Getting next node from start node ${startNode.id}`);
         let currentNode = await storage.getNextNode(startNode.id, document.workflowId, conditionContext);
+        console.log(`[Graph Traversal] Next node after start:`, currentNode ? { id: currentNode.id, type: currentNode.type, name: currentNode.name } : null);
         
         // Auto-advance through condition and action nodes until we reach approval or end
         while (currentNode && (currentNode.type === 'condition' || currentNode.type === 'action')) {
@@ -912,6 +945,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       console.error("Error fetching users:", error);
       res.status(500).json({ message: "Failed to fetch users" });
+    }
+  });
+
+  // Update user role (admin only)
+  app.put("/api/users/:id/role", isAuthenticated, async (req: any, res) => {
+    try {
+      const currentUser = await storage.getUser(req.user?.claims?.sub);
+      if (currentUser?.role !== "admin") {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      const { role } = req.body;
+      if (!role || !['admin', 'approver', 'submitter'].includes(role)) {
+        return res.status(400).json({ message: "Invalid role. Must be admin, approver, or submitter" });
+      }
+
+      const targetUser = await storage.getUser(req.params.id);
+      if (!targetUser) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      const updatedUser = await storage.updateUserRole(req.params.id, role);
+      
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "user",
+        entityId: req.params.id,
+        action: "role_updated",
+        userId: req.user?.claims?.sub,
+        changes: { oldRole: targetUser.role, newRole: role },
+      });
+
+      res.json(updatedUser);
+    } catch (error) {
+      console.error("Error updating user role:", error);
+      res.status(500).json({ message: "Failed to update user role" });
     }
   });
 

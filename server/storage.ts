@@ -39,6 +39,7 @@ export interface IStorage {
   // User operations - required for Replit Auth
   getUser(id: string): Promise<User | undefined>;
   upsertUser(user: UpsertUser): Promise<User>;
+  updateUserRole(id: string, role: string): Promise<User>;
   getAllUsers(): Promise<User[]>;
 
   // Workflow operations
@@ -125,9 +126,26 @@ export class DatabaseStorage implements IStorage {
   }
 
   async upsertUser(userData: UpsertUser): Promise<User> {
+    // Check if this is a new user by trying to find them first
+    const existingUser = await this.getUser(userData.id);
+    
+    // Auto-promote first user to admin if no admins exist
+    let roleToSet = userData.role;
+    if (!existingUser) {
+      const adminCount = await db
+        .select({ count: count() })
+        .from(users)
+        .where(eq(users.role, 'admin'));
+      
+      if (adminCount[0].count === 0) {
+        console.log(`[Auth] No admins exist. Promoting first user ${userData.id} to admin role.`);
+        roleToSet = 'admin';
+      }
+    }
+
     const [user] = await db
       .insert(users)
-      .values(userData)
+      .values({ ...userData, role: roleToSet || undefined })
       .onConflictDoUpdate({
         target: users.id,
         set: {
@@ -137,6 +155,15 @@ export class DatabaseStorage implements IStorage {
       })
       .returning();
     return user;
+  }
+
+  async updateUserRole(id: string, role: string): Promise<User> {
+    const [updated] = await db
+      .update(users)
+      .set({ role: role as any, updatedAt: new Date() })
+      .where(eq(users.id, id))
+      .returning();
+    return updated;
   }
 
   async getAllUsers(): Promise<User[]> {
@@ -502,8 +529,30 @@ export class DatabaseStorage implements IStorage {
 
   async getStartNode(workflowId: string): Promise<WorkflowNode | null> {
     const nodes = await this.getWorkflowNodes(workflowId);
-    const startNode = nodes.find(n => n.type === 'start');
-    return startNode || null;
+    const connections = await this.getWorkflowConnections(workflowId);
+    
+    // Find start nodes
+    const startNodes = nodes.filter(n => n.type === 'start');
+    
+    if (startNodes.length === 0) {
+      return null;
+    }
+    
+    // If there's only one start node, return it
+    if (startNodes.length === 1) {
+      return startNodes[0];
+    }
+    
+    // If there are multiple start nodes, find one that has outgoing connections
+    for (const startNode of startNodes) {
+      const hasOutgoingConnections = connections.some(c => c.sourceNodeId === startNode.id);
+      if (hasOutgoingConnections) {
+        return startNode;
+      }
+    }
+    
+    // Fallback to first start node if none have connections
+    return startNodes[0];
   }
 
   evaluateConditions(conditions: WorkflowCondition[], context: ConditionContext): boolean {
