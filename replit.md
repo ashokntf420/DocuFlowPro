@@ -31,11 +31,30 @@ Preferred communication style: Simple, everyday language.
 - **Email Service**: SendGrid for automated email notifications
 
 ### Database Schema Design
-- **Primary Tables**: Users, Workflows, WorkflowStages, Documents, DocumentVersions, Approvals, AuditLog
+- **Primary Tables**: Users, Workflows, WorkflowStages, WorkflowNodes, WorkflowConnections, WorkflowConditions, Documents, DocumentVersions, Approvals, AuditLog
 - **User Management**: Role-based access control (admin, approver, submitter)
 - **Document Lifecycle**: Status tracking (pending, in_review, approved, rejected, requires_changes)
-- **Workflow Engine**: Multi-stage approval processes with conditional routing
+- **Workflow Engine**: Graph-based traversal engine with conditional routing (replaces linear stages)
 - **Audit Trail**: Comprehensive logging of all user actions and system events
+
+### Workflow Graph Engine (New Architecture)
+- **Graph-Based Traversal**: Documents now traverse through workflow_nodes and workflow_connections instead of linear workflow_stages
+- **Node Types**: start, approval, condition, action, end - each with specific behaviors
+- **Condition Evaluation**: Supports field_equals, field_contains, user_role, document_type, priority_level, department, custom conditions
+- **Connection Labels**: "Yes"/"No", "Approved"/"Rejected" for conditional branching
+- **Backward Compatibility**: Legacy workflow_stages still supported for existing workflows (documents use currentNodeId OR currentStageId)
+- **Auto-Advancement**: Condition and action nodes are automatically traversed until an approval or end node is reached
+- **Storage Functions**: getWorkflowGraph(), evaluateConditions(), getNextNode(), getStartNode()
+
+### Escalation System
+- **Cron Job**: Hourly check for documents exceeding SLA (escalationHours)
+- **Notifications**: Automatic email alerts to admins when documents exceed their SLA
+- **Audit Logging**: All escalations are recorded in the audit trail
+
+### Document Versioning
+- **Version History**: Full version tracking for all documents
+- **API Endpoint**: POST /api/documents/:id/versions for uploading new versions
+- **Workflow Restart**: Documents with new versions automatically restart approval process if rejected/requires_changes
 
 ### Authentication and Authorization
 - **Provider**: Replit OIDC authentication

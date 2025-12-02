@@ -444,22 +444,70 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const document = await storage.createDocument(documentData);
 
-      // Get workflow and its first stage
-      const stages = await storage.getWorkflowStages(document.workflowId);
-      if (stages.length > 0) {
-        const firstStage = stages[0];
-        await storage.updateDocument(document.id, updateDocumentSchema.parse({
-          currentStageId: firstStage.id,
-          status: "in_review",
-        }));
+      // Get submitter for condition context
+      const submitter = await storage.getUser(userId);
+      const conditionContext = {
+        document,
+        submitter: submitter || undefined,
+        metadata: (document.metadata as Record<string, any>) || {},
+      };
 
-        // Send notification to approvers (simplified - would need user lookup by role)
-        await storage.createEmailNotification({
-          recipientId: userId, // This should be the actual approver
-          subject: `New Document Pending Approval: ${document.name}`,
-          body: `A new document "${document.name}" has been submitted and requires your approval.`,
-          type: "task_assignment",
-        });
+      // Try graph-based initialization first (new approach)
+      const startNode = await storage.getStartNode(document.workflowId);
+      
+      if (startNode) {
+        // Graph-based workflow - traverse from Start to first approval node
+        let currentNode = await storage.getNextNode(startNode.id, document.workflowId, conditionContext);
+        
+        // Auto-advance through condition and action nodes until we reach approval or end
+        while (currentNode && (currentNode.type === 'condition' || currentNode.type === 'action')) {
+          await storage.createAuditLog({
+            entityType: "document",
+            entityId: document.id,
+            action: `traversed_${currentNode.type}_node`,
+            userId,
+            changes: { nodeId: currentNode.id, nodeName: currentNode.name },
+          });
+          currentNode = await storage.getNextNode(currentNode.id, document.workflowId, conditionContext);
+        }
+
+        if (currentNode && currentNode.type === 'approval') {
+          // Found first approval node - set document to this node
+          await storage.updateDocument(document.id, updateDocumentSchema.parse({
+            currentNodeId: currentNode.id,
+            status: "in_review",
+          }));
+
+          // Send notification to approvers for this node's role
+          await storage.createEmailNotification({
+            recipientId: userId, // This should be users with currentNode.approverRole
+            subject: `New Document Pending Approval: ${document.name}`,
+            body: `A new document "${document.name}" has been submitted and requires your approval.`,
+            type: "task_assignment",
+          });
+        } else if (currentNode && currentNode.type === 'end') {
+          // Workflow has no approval nodes - auto-approve
+          await storage.updateDocument(document.id, updateDocumentSchema.parse({
+            status: "approved",
+          }));
+        }
+      } else {
+        // Fallback to legacy linear stages (backward compatibility)
+        const stages = await storage.getWorkflowStages(document.workflowId);
+        if (stages.length > 0) {
+          const firstStage = stages[0];
+          await storage.updateDocument(document.id, updateDocumentSchema.parse({
+            currentStageId: firstStage.id,
+            status: "in_review",
+          }));
+
+          await storage.createEmailNotification({
+            recipientId: userId,
+            subject: `New Document Pending Approval: ${document.name}`,
+            body: `A new document "${document.name}" has been submitted and requires your approval.`,
+            type: "task_assignment",
+          });
+        }
       }
 
       // Create audit log
@@ -495,7 +543,132 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Approval routes
+  // Document versioning API - Upload new version to existing document
+  app.post("/api/documents/:id/versions", isAuthenticated, async (req: any, res) => {
+    try {
+      const userId = req.user?.claims?.sub;
+      const documentId = req.params.id;
+      const { fileURL } = req.body;
+
+      if (!fileURL) {
+        return res.status(400).json({ message: "fileURL is required" });
+      }
+
+      // Get existing document
+      const document = await storage.getDocumentById(documentId);
+      if (!document) {
+        return res.status(404).json({ message: "Document not found" });
+      }
+
+      // Check authorization - only submitter or admin can upload new versions
+      const currentUser = await storage.getUser(userId);
+      if (!currentUser) {
+        return res.status(401).json({ message: "User not found" });
+      }
+
+      const canUploadVersion = currentUser.role === 'admin' || document.submittedBy === userId;
+      if (!canUploadVersion) {
+        return res.status(403).json({ message: "Only the document submitter or admin can upload new versions" });
+      }
+
+      // Get current version count
+      const existingVersions = await storage.getDocumentVersions(documentId);
+      const nextVersion = existingVersions.length + 1;
+
+      // Set up file path with ACL
+      const objectStorageService = new ObjectStorageService();
+      const filePath = await objectStorageService.trySetObjectEntityAclPolicy(
+        fileURL,
+        {
+          owner: userId,
+          visibility: "private",
+        }
+      );
+
+      // Create version record
+      const version = await storage.createDocumentVersion({
+        documentId,
+        version: nextVersion,
+        filePath,
+        uploadedBy: userId,
+      });
+
+      // Update the main document's file path to the new version
+      await storage.updateDocument(documentId, updateDocumentSchema.parse({
+        filePath,
+      }));
+
+      // If document was rejected or requires changes, reset to pending for re-review
+      if (['rejected', 'requires_changes'].includes(document.status)) {
+        // Find the first approval stage/node to restart the workflow
+        const startNode = await storage.getStartNode(document.workflowId);
+        
+        if (startNode && document.currentNodeId) {
+          // Graph-based workflow - restart from first approval node
+          const conditionContext = {
+            document,
+            submitter: await storage.getUser(document.submittedBy) || undefined,
+            metadata: (document.metadata as Record<string, any>) || {},
+          };
+
+          let currentNode = await storage.getNextNode(startNode.id, document.workflowId, conditionContext);
+          
+          // Auto-advance through condition/action nodes
+          while (currentNode && (currentNode.type === 'condition' || currentNode.type === 'action')) {
+            currentNode = await storage.getNextNode(currentNode.id, document.workflowId, conditionContext);
+          }
+
+          if (currentNode && currentNode.type === 'approval') {
+            await storage.updateDocument(documentId, updateDocumentSchema.parse({
+              status: "in_review",
+              currentNodeId: currentNode.id,
+            }));
+          }
+        } else {
+          // Linear workflow - restart from first stage
+          const stages = await storage.getWorkflowStages(document.workflowId);
+          if (stages.length > 0) {
+            await storage.updateDocument(documentId, updateDocumentSchema.parse({
+              status: "in_review",
+              currentStageId: stages[0].id,
+            }));
+          }
+        }
+      }
+
+      // Create audit log
+      await storage.createAuditLog({
+        entityType: "document",
+        entityId: documentId,
+        action: "new_version_uploaded",
+        userId,
+        changes: { version: nextVersion, filePath },
+      });
+
+      res.json({ version, message: "New version uploaded successfully" });
+    } catch (error) {
+      console.error("Error uploading document version:", error);
+      res.status(500).json({ message: "Failed to upload document version" });
+    }
+  });
+
+  // Get document versions
+  app.get("/api/documents/:id/versions", isAuthenticated, async (req, res) => {
+    try {
+      const document = await storage.getDocumentById(req.params.id);
+      if (!document) {
+        return res.status(404).json({ message: "Document not found" });
+      }
+
+      const versions = await storage.getDocumentVersions(document.id);
+      res.json(versions);
+    } catch (error) {
+      console.error("Error fetching document versions:", error);
+      res.status(500).json({ message: "Failed to fetch document versions" });
+    }
+  });
+
+  // Approval routes - Graph-based traversal engine
   app.post("/api/documents/:id/approve", isAuthenticated, async (req: any, res) => {
     try {
       const userId = req.user?.claims?.sub;
@@ -508,65 +681,146 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       // Validate document is in approvable state
-      if (!document.currentStageId || !['pending', 'in_review'].includes(document.status)) {
+      const hasActiveNode = document.currentNodeId || document.currentStageId;
+      if (!hasActiveNode || !['pending', 'in_review'].includes(document.status)) {
         return res.status(400).json({ message: "Document is not in an approvable state" });
       }
 
-      // Get the current stage to check required approver role
-      const stages = await storage.getWorkflowStages(document.workflowId);
-      const currentStage = stages.find(s => s.id === document.currentStageId);
-      if (!currentStage) {
-        return res.status(404).json({ message: "Current approval stage not found" });
-      }
-
-      // Check if user is authorized for this specific stage
       const currentUser = await storage.getUser(userId);
       if (!currentUser) {
         return res.status(401).json({ message: "User not found" });
       }
 
-      // Admin can approve any stage, otherwise must match stage's required approver role
-      const canApprove = currentUser.role === 'admin' || currentUser.role === currentStage.approverRole;
+      // Get submitter for condition evaluation context
+      const submitter = await storage.getUser(document.submittedBy);
+
+      // Check authorization based on current node (graph-based) or stage (legacy)
+      let currentApproverRole: string | null = null;
+      let currentStageId = document.currentStageId;
+
+      if (document.currentNodeId) {
+        // Graph-based workflow - get current node
+        const nodes = await storage.getWorkflowNodes(document.workflowId);
+        const currentNode = nodes.find(n => n.id === document.currentNodeId);
+        
+        if (currentNode && currentNode.type === 'approval') {
+          currentApproverRole = currentNode.approverRole || null;
+        }
+      } else if (document.currentStageId) {
+        // Legacy linear workflow - get current stage
+        const stages = await storage.getWorkflowStages(document.workflowId);
+        const currentStage = stages.find(s => s.id === document.currentStageId);
+        if (currentStage) {
+          currentApproverRole = currentStage.approverRole;
+        }
+      }
+
+      // Admin can approve any stage, otherwise must match required approver role
+      const canApprove = currentUser.role === 'admin' || 
+        (currentApproverRole && currentUser.role === currentApproverRole);
+      
       if (!canApprove) {
         return res.status(403).json({ 
-          message: `Only ${currentStage.approverRole} role or admin can approve this stage` 
+          message: `Only ${currentApproverRole || 'authorized users'} or admin can approve this document` 
         });
       }
 
-      // Create approval record
-      const approval = await storage.createApproval({
+      // Create approval record - use nodeId for graph workflows, stageId for legacy
+      const approvalData: {
+        documentId: string;
+        stageId?: string;
+        nodeId?: string;
+        approverId: string;
+        action: string;
+        comments?: string;
+      } = {
         documentId,
-        stageId: document.currentStageId!,
         approverId: userId,
         action,
         comments,
-      });
+      };
+      
+      if (document.currentNodeId) {
+        approvalData.nodeId = document.currentNodeId;
+      } else if (document.currentStageId) {
+        approvalData.stageId = document.currentStageId;
+      }
 
-      // Update document status
+      const approval = await storage.createApproval(approvalData);
+
+      // Build condition context for graph traversal
+      const conditionContext = {
+        document,
+        submitter: submitter || undefined,
+        metadata: (document.metadata as Record<string, any>) || {},
+      };
+
+      // Process approval action with graph traversal
       let newStatus = document.status;
+      let newNodeId: string | null = document.currentNodeId;
+      let newStageId: string | null = document.currentStageId;
+
       if (action === "approved") {
-        // Check if there are more stages
-        const stages = await storage.getWorkflowStages(document.workflowId);
-        const currentStageIndex = stages.findIndex(s => s.id === document.currentStageId);
-        
-        if (currentStageIndex < stages.length - 1) {
-          // Move to next stage
-          const nextStage = stages[currentStageIndex + 1];
-          await storage.updateDocument(documentId, updateDocumentSchema.parse({
-            currentStageId: nextStage.id,
-          }));
-        } else {
-          // Final approval
-          newStatus = "approved";
+        // Use graph-based traversal if currentNodeId exists
+        if (document.currentNodeId) {
+          // Traverse to next node using graph engine
+          let nextNode = await storage.getNextNode(document.currentNodeId, document.workflowId, conditionContext);
+
+          // Auto-advance through condition and action nodes until we hit approval or end
+          while (nextNode && (nextNode.type === 'condition' || nextNode.type === 'action')) {
+            // Log traversal for audit
+            await storage.createAuditLog({
+              entityType: "document",
+              entityId: documentId,
+              action: `traversed_${nextNode.type}_node`,
+              userId,
+              changes: { nodeId: nextNode.id, nodeName: nextNode.name },
+            });
+
+            // Move to the next node
+            nextNode = await storage.getNextNode(nextNode.id, document.workflowId, conditionContext);
+          }
+
+          if (!nextNode || nextNode.type === 'end') {
+            // Reached end of workflow - final approval
+            newStatus = "approved";
+            newNodeId = null;
+            newStageId = null;
+          } else if (nextNode.type === 'approval') {
+            // Move to next approval node
+            newStatus = "in_review";
+            newNodeId = nextNode.id;
+          }
+
           await storage.updateDocument(documentId, updateDocumentSchema.parse({
             status: newStatus,
-            currentStageId: null,
+            currentNodeId: newNodeId,
+            currentStageId: newStageId,
           }));
+        } else {
+          // Fallback to legacy linear stage progression
+          const stages = await storage.getWorkflowStages(document.workflowId);
+          const currentStageIndex = stages.findIndex(s => s.id === document.currentStageId);
+          
+          if (currentStageIndex < stages.length - 1) {
+            const nextStage = stages[currentStageIndex + 1];
+            newStageId = nextStage.id;
+            await storage.updateDocument(documentId, updateDocumentSchema.parse({
+              currentStageId: newStageId,
+            }));
+          } else {
+            newStatus = "approved";
+            await storage.updateDocument(documentId, updateDocumentSchema.parse({
+              status: newStatus,
+              currentStageId: null,
+            }));
+          }
         }
       } else if (action === "rejected") {
         newStatus = "rejected";
         await storage.updateDocument(documentId, updateDocumentSchema.parse({
           status: newStatus,
+          currentNodeId: null,
           currentStageId: null,
         }));
       } else if (action === "changes_requested") {
@@ -582,11 +836,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
         entityId: documentId,
         action: `${action}_by_approver`,
         userId,
-        changes: { status: newStatus, comments },
+        changes: { status: newStatus, comments, nodeId: newNodeId },
       });
 
       // Send notification to document submitter
-      const submitter = await storage.getUser(document.submittedBy);
       if (submitter?.email) {
         const approver = await storage.getUser(userId);
         await emailService.sendApprovalNotificationEmail(
@@ -597,7 +850,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         );
       }
 
-      res.json({ success: true, approval });
+      res.json({ success: true, approval, newStatus, newNodeId });
     } catch (error) {
       console.error("Error processing approval:", error);
       res.status(500).json({ message: "Failed to process approval" });

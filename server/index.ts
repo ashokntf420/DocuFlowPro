@@ -67,5 +67,12 @@ app.use((req, res, next) => {
     reusePort: true,
   }, () => {
     log(`serving on port ${port}`);
+    
+    // Start the escalation cron job after server is running
+    import("./escalation").then(({ startEscalationCron }) => {
+      startEscalationCron();
+    }).catch(err => {
+      console.error("Failed to start escalation cron:", err);
+    });
   });
 })();

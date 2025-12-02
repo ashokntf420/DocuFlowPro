@@ -111,6 +111,7 @@ export const documents = pgTable("documents", {
   status: documentStatusEnum("status").default("pending").notNull(),
   priority: priorityEnum("priority").default("medium").notNull(),
   currentStageId: varchar("current_stage_id").references(() => workflowStages.id),
+  currentNodeId: varchar("current_node_id").references(() => workflowNodes.id), // Graph-based traversal (new)
   metadata: jsonb("metadata"),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -130,7 +131,8 @@ export const documentVersions = pgTable("document_versions", {
 export const approvals = pgTable("approvals", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   documentId: varchar("document_id").references(() => documents.id, { onDelete: "cascade" }).notNull(),
-  stageId: varchar("stage_id").references(() => workflowStages.id).notNull(),
+  stageId: varchar("stage_id").references(() => workflowStages.id), // Optional for legacy workflows
+  nodeId: varchar("node_id").references(() => workflowNodes.id), // Optional for graph-based workflows
   approverId: varchar("approver_id").references(() => users.id).notNull(),
   action: varchar("action").notNull(), // "approved", "rejected", "changes_requested"
   comments: text("comments"),
@@ -239,6 +241,10 @@ export const documentsRelations = relations(documents, ({ one, many }) => ({
   currentStage: one(workflowStages, {
     fields: [documents.currentStageId],
     references: [workflowStages.id],
+  }),
+  currentNode: one(workflowNodes, {
+    fields: [documents.currentNodeId],
+    references: [workflowNodes.id],
   }),
   versions: many(documentVersions),
   approvals: many(approvals),
